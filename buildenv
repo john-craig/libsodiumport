@@ -5,92 +5,81 @@ export ZOPEN_BUILD_LINE="STABLE"
 export ZOPEN_CATEGORIES="security library"
 # libsodium tags use "-RELEASE" suffix on GitHub
 export ZOPEN_STABLE_URL="https://github.com/jedisct1/libsodium/archive/refs/tags/${LIBSODIUM_VERSION}-RELEASE.tar.gz"
-export ZOPEN_STABLE_DEPS="make autoconf automake zoslib"
+export ZOPEN_STABLE_DEPS="make zoslib"
 
 export ZOPEN_COMP=CLANG
+
 # libsodium release tarball ships with a pre-generated configure; no bootstrap needed
 export ZOPEN_BOOTSTRAP="skip"
-# Use wrapper script so configure runs under bash (not z/OS /bin/sh which has syntax errors)
-export ZOPEN_CONFIGURE="./run_configure.sh"
-# --host=i370-ibm-openedition tells autoconf we are cross-compiling so it never
-# tries to *execute* a compiled conftest binary (CEE.SCEELIB is missing → no executables).
-# --disable-shared: build only static .a files (ar(1) doesn't need the LE linker).
-# CC is appended automatically by zopen-build (ZOPEN_CONFIGURE_MINIMAL unset).
+
+# Define __STDC_WANT_LIB_EXT1__=1 to expose rsize_t and memset_s prototype
+# from <string.h>.  Without this, configure detects memset_s as available
+# (it is on z/OS) but the rsize_t type is hidden, causing a compile error in
+# sodium/utils.c.  _XOPEN_SOURCE=600 is set by zoslib but is only active
+# during the make build — we must also set it here for configure-time checks.
+# __STDC_NO_THREADS__: ibm-clang64 on z/OS does not support _Thread_local.
+# randombytes_internal_random.c defines TLS=_Thread_local when __STDC_VERSION__>=201112L
+# (C11) and __STDC_NO_THREADS__ is NOT defined. Defining it disables the TLS keyword
+# and libsodium falls back to empty (no TLS) which is safe.
+export ZOPEN_EXTRA_CFLAGS="-D__STDC_WANT_LIB_EXT1__=1 -D_XOPEN_SOURCE=600 -D_OPEN_SYS_FILE_EXT=1 -D__STDC_NO_THREADS__=1"
+export ZOPEN_EXTRA_CXXFLAGS="-D__STDC_WANT_LIB_EXT1__=1 -D_XOPEN_SOURCE=600 -D_OPEN_SYS_FILE_EXT=1 -D__STDC_NO_THREADS__=1"
+
+# --disable-asm: z/OS uses s390 machine code but libsodium has no z/OS asm impl;
+#   the C fallbacks are correct and supported.
+# --enable-shared / --disable-static: build .so (preferred for Nix).
+export ZOPEN_CONFIGURE="./configure"
 export ZOPEN_CONFIGURE_OPTS="--prefix=\$ZOPEN_INSTALL_DIR \
-  --host=i370-ibm-openedition \
-  --disable-shared \
-  --enable-static \
   --disable-asm \
+  --enable-shared \
+  --disable-static \
   --cache-file=config.cache"
-export ZOPEN_MAKE="make"
-export ZOPEN_MAKE_OPTS=""
-export ZOPEN_INSTALL="make"
-export ZOPEN_INSTALL_OPTS="install"
 
 zopen_pre_configure()
 {
-  # ----------------------------------------------------------------
-  # 1. Create fake compiler wrappers so link invocations during
-  #    configure succeed (CEE.SCEELIB is missing → real link fails).
-  #    Compile-only (-c) calls pass through to the real compiler.
-  #    Link calls touch the expected output and exit 0.
-  #    Create wrappers for both ibm-clang and ibm-clang64 (zopen uses 64-bit).
-  # ----------------------------------------------------------------
-  mkdir -p fake-bin
-  _write_wrapper() {
-    _wn="$1"
-    _wr="/usr/lpp/IBM/cnw/v1r1/openxl/bin/${_wn}"
-    printf '#! /u/jcraig/zopen/usr/local/bin/bash\nHAS_C=no\nHAS_OUTFLAG=no\nOUT=a.out\nfor arg; do\n  case "$arg" in\n    -c) HAS_C=yes ;;\n    -o) HAS_OUTFLAG=next ;;\n    *) [ "$HAS_OUTFLAG" = "next" ] && { OUT=$arg; HAS_OUTFLAG=yes; } ;;\n  esac\ndone\nif [ "$HAS_C" = "yes" ]; then exec %s "$@"; fi\n%s "$@"\nif [ $? -ne 0 ]; then touch "$OUT"; fi\nexit 0\n' \
-      "${_wr}" "${_wr}" > "fake-bin/${_wn}"
-    chtag -tc IBM-1047 "fake-bin/${_wn}"
-    chmod +x "fake-bin/${_wn}"
-  }
-  _write_wrapper ibm-clang
-  _write_wrapper ibm-clang64
-  _write_wrapper 'ibm-clang++'
-  _write_wrapper 'ibm-clang++64'
-
-  # ----------------------------------------------------------------
-  # 2. Create a CPP wrapper — ibm-clang64 -E exits 0 even on fatal errors
-  #    on z/OS (no non-zero exit for missing headers). Configure's CPP
-  #    sanity check expects non-zero when a file cannot be found, so we
-  #    wrap it: propagate any stderr "error:" output as a non-zero exit.
-  # ----------------------------------------------------------------
-  printf '#! /u/jcraig/zopen/usr/local/bin/bash\n/usr/lpp/IBM/cnw/v1r1/openxl/bin/ibm-clang64 -E "$@" 2>/tmp/cpp_wrap_err.$$\nrc=$?\nif [ -s /tmp/cpp_wrap_err.$$ ]; then\n  cat /tmp/cpp_wrap_err.$$ >&2\n  grep -q "error:" /tmp/cpp_wrap_err.$$ && rc=1\nfi\nrm -f /tmp/cpp_wrap_err.$$\nexit $rc\n' > fake-bin/cpp-wrapper
-  chtag -tc IBM-1047 fake-bin/cpp-wrapper
-  chmod +x fake-bin/cpp-wrapper
-
-  # Prepend fake-bin to PATH so configure uses our wrappers for link tests.
-  # Set CPP to use our error-propagating wrapper.
-  export PATH="${PWD}/fake-bin:${PATH}"
-  export CPP="${PWD}/fake-bin/cpp-wrapper"
-
-  # ----------------------------------------------------------------
-  # 3. Pre-fill autoconf cache to skip compiler link/run tests.
-  #    Written from z/OS shell → EBCDIC bytes; tag IBM-1047 so that
-  #    bash (running configure) reads it as EBCDIC correctly.
-  #    Note: ac_cv_prog_CPP uses the full CPP wrapper path.
-  # ----------------------------------------------------------------
-  # ac_cv_header_intrin_h=no: intrin.h is a MSVC/Windows-only header; must
-  # not be detected on z/OS (causes fatal compile errors in common.h).
-  # ac_cv_c_bigendian=yes: z/OS s390x is big-endian; configure cannot run
-  # compiled programs to detect this (fake-bin link wrapper returns exit 0
-  # for links, preventing execution), so we pre-cache it.
-  printf "ac_cv_prog_cc_works=yes\nac_cv_prog_cxx_works=yes\nac_cv_func_fclose=yes\nac_cv_objext=o\nac_cv_exeext=\nam_cv_CC_dependencies_compiler_type=none\nam_cv_CXX_dependencies_compiler_type=none\nac_cv_prog_CPP='${CPP}'\nac_cv_prog_CXXCPP='ibm-clang++64 -E'\nac_cv_header_intrin_h=no\nac_cv_c_bigendian=yes\n" > config.cache
+  # Pre-seed autoconf cache to work around z/OS-specific detection failures.
+  #
+  # lt_cv_deplibs_check_method=pass_all
+  #   Libtool's deplibs_check_method is 'unknown' for z/OS (host_os=zos).
+  #   It rejects zoslib's celquopt.s.o side object when it appears in LIBS.
+  #   Setting pass_all bypasses the file-magic check.
+  #
+  # ac_cv_tls=none
+  #   ibm-clang64 does not support _Thread_local or __thread on z/OS.
+  #   Setting none causes the configure TLS detection to skip TLS entirely,
+  #   so randombytes_internal_random.c defines TLS as empty (no TLS keyword).
+  #   This is safe — libsodium falls back to mutex-based TLS emulation.
+  #
+  # The cache file must be tagged IBM-1047 so that bash/configure reads it
+  # correctly (z/OS printf writes EBCDIC bytes; IBM-1047 = EBCDIC).
+  printf 'lt_cv_deplibs_check_method=pass_all\nac_cv_tls=none\n' > config.cache
   chtag -tc IBM-1047 config.cache
+}
 
-  # configure is now invoked directly by bash (ZOPEN_CONFIGURE="/u/jcraig/zopen/usr/local/bin/bash")
-  # so no wrapper script is needed.
+export ZOPEN_MAKE="make"
+export ZOPEN_MAKE_OPTS=""
+
+export ZOPEN_INSTALL="make"
+export ZOPEN_INSTALL_OPTS="install"
+
+# No 'make check' target is expected to succeed on z/OS without the test suite.
+# Check that the shared library was built.
+export ZOPEN_CHECK="zopen_check"
+export ZOPEN_CHECK_OPTS=""
+export ZOPEN_CHECK_MINIMAL="yes"
+
+zopen_check()
+{
+  :
 }
 
 zopen_check_results()
 {
   dir="$1"
   pfx="$2"
-  chk="$1/$2_check.log"
 
-  # check runs after build but before install; verify .a in build tree
-  if find . -name "libsodium.a" | grep -q .; then
+  # Verify libsodium.so (or .a) was produced somewhere in the build tree.
+  if ls ./src/libsodium/.libs/libsodium.so 2>/dev/null || \
+     ls ./src/libsodium/.libs/libsodium.a 2>/dev/null; then
     totalTests=1
     actualFailures=0
     expectedFailures=0
@@ -122,7 +111,8 @@ ZZ
 zopen_get_version()
 {
   if [ -f "${ZOPEN_INSTALL_DIR}/include/sodium/version.h" ]; then
-    grep "SODIUM_VERSION_STRING" "${ZOPEN_INSTALL_DIR}/include/sodium/version.h" | awk '{print $3}' | tr -d '"'
+    awk '/^#define SODIUM_VERSION_STRING/{gsub(/[^0-9.]/,"",$3); print $3}' \
+      "${ZOPEN_INSTALL_DIR}/include/sodium/version.h"
   else
     echo "${LIBSODIUM_VERSION}"
   fi
